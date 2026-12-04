@@ -229,9 +229,6 @@ class ElfFile(object):
 		self.ehdr = ElfEHdr()
 		self.ehdr.load(f)
 
-		if self.ignore_shdrs:
-			self.ehdr.shnum = 0
-
 		self.phdrs = []
 		self.segments = []
 		if self.ehdr.has_segments():
@@ -242,14 +239,14 @@ class ElfFile(object):
 				self.phdrs.append(phdr)
 				if phdr.filesz > 0:
 					f.seek(start_offset + phdr.offset)
-					data = f.read(phdr.filesz)
+					data = read_exact(f, phdr.filesz, 'ELF program segment')
 				else:
 					data = b''
 				self.segments.append(data)
 
 		self.shdrs = []
 		self.sections = []
-		if self.ehdr.has_sections():
+		if not self.ignore_shdrs and self.ehdr.has_sections():
 			for i in range(self.ehdr.shnum):
 				f.seek(start_offset + self.ehdr.shoff + i * self.ehdr.shentsize)
 				shdr = ElfSHdr(i)
@@ -550,21 +547,26 @@ class SignedElfFile(object):
 		self.signature = None
 		self.version_data = None
 
-		self.paid = kwargs['paid'] if 'paid' in kwargs and not kwargs['paid'] is None else self._derive_paid()
 		self.ptype = kwargs['ptype'] if 'ptype' in kwargs and not kwargs['ptype'] is None else SignedElfExInfo.PTYPE_FAKE
 		self.app_version = kwargs['app_version'] if 'app_version' in kwargs and not kwargs['app_version'] is None else 0
 		self.fw_version = kwargs['fw_version'] if 'fw_version' in kwargs and not kwargs['fw_version'] is None else 0
 		self.auth_info = kwargs['auth_info'] if 'auth_info' in kwargs and not kwargs['auth_info'] is None else None
+		self.publisher_profile = self.ptype == SignedElfExInfo.PTYPE_FAKE and self.auth_info is None
+		self.paid = kwargs.get('paid')
+		if self.paid is None:
+			self.paid = self._derive_paid()
 		self.content_id = kwargs.get('content_id')
 
 	def _derive_paid(self):
 		is_exec = self.elf.ehdr.type in [
 			ElfEHdr.ET_EXEC, ElfEHdr.ET_SCE_EXEC, ElfEHdr.ET_SCE_EXEC_ASLR]
+		prefix = 0x4100000000000000 if self.publisher_profile else 0x3100000000000000
+		suffix = 1 if is_exec else 2
 		if self.elf.ex_info_byte == 0x40:
-			return 0x3100000000001101 if is_exec else 0x3100000000001102
-		if self.elf.ex_info_byte == 0x80:
-			return 0x3100000000001001 if is_exec else 0x3100000000001002
-		return 0x3100000000000001 if is_exec else 0x3100000000000002
+			suffix |= 0x1100
+		elif self.elf.ex_info_byte == 0x80:
+			suffix |= 0x1000
+		return prefix | suffix
 
 	def _prepare(self):
 		self.magic = SignedElfFile.MAGIC
@@ -579,13 +581,16 @@ class SignedElfFile(object):
 		self.flags |= (signed_block_count & SignedElfFile.FLAGS_SEGMENT_SIGNED_MASK) << SignedElfFile.FLAGS_SEGMENT_SIGNED_SHIFT
 
 		self.entries = []
-		entry_idx = 0
-		for i in range(self.elf.ehdr.phnum):
-			phdr = self.elf.phdrs[i]
+		segments = []
+		for i, phdr in enumerate(self.elf.phdrs):
 			if phdr.type == ElfPHdr.PT_SCE_VERSION:
 				self.version_data = self.elf.segments[i]
 			if not phdr.type in [ElfPHdr.PT_LOAD, ElfPHdr.PT_SCE_RELRO, ElfPHdr.PT_SCE_DYNLIBDATA, ElfPHdr.PT_SCE_COMMENT]:
 				continue
+			if self.publisher_profile and not phdr.filesz:
+				continue
+			segments.append(i)
+			entry_idx = len(self.entries)
 			meta_entry = SignedElfEntry(entry_idx)
 			meta_entry.props = 0
 			meta_entry.encrypted = False
@@ -601,7 +606,8 @@ class SignedElfFile(object):
 			data_entry.block_size = BLOCK_SIZE
 			data_entry.segment_index = i
 			self.entries.append(data_entry)
-			entry_idx += 2
+		if not segments:
+			raise ElfError('ELF has no loadable segment content.')
 		self.num_entries = len(self.entries)
 
 		self.ex_info = SignedElfExInfo()
@@ -635,7 +641,7 @@ class SignedElfFile(object):
 			self.meta_blocks.append(meta_block)
 
 		self.meta_footer = SignedElfMetaFooter()
-		self.meta_footer.unk1 = 0x10000
+		self.meta_footer.unk1 = 0 if self.publisher_profile else 0x10000
 
 		if not self.auth_info is None:
 			self.signature = (struct.pack('<QQ', len(self.auth_info), self.ex_info.paid) + self.auth_info[8:]).ljust(SIGNATURE_SIZE, b'\0')
@@ -644,10 +650,8 @@ class SignedElfFile(object):
 
 		entry_idx = 0
 		offset = self.header_size + self.meta_size
-		for i in range(self.elf.ehdr.phnum):
+		for order, i in enumerate(segments):
 			phdr = self.elf.phdrs[i]
-			if not phdr.type in [ElfPHdr.PT_LOAD, ElfPHdr.PT_SCE_RELRO, ElfPHdr.PT_SCE_DYNLIBDATA, ElfPHdr.PT_SCE_COMMENT]:
-				continue
 			print('processing segment #{0:02}...'.format(i))
 
 			meta_entry, data_entry = self.entries[entry_idx], self.entries[entry_idx + 1]
@@ -663,7 +667,8 @@ class SignedElfFile(object):
 			data_entry.offset = offset
 			data_entry.memsz = data_entry.filesz = phdr.filesz
 			offset += data_entry.filesz
-			offset = align_up(offset, 16)
+			if not self.publisher_profile or order + 1 < len(segments):
+				offset = align_up(offset, 16)
 
 			entry_idx += 2
 
@@ -714,12 +719,14 @@ class SignedElfFile(object):
 			f.seek(start_offset + entry.offset)
 			f.write(entry.data)
 
-		if f.tell() < self.file_size:
-			f.seek(self.file_size-1)
+		trailer_offset = start_offset + self.file_size
+		if f.tell() < trailer_offset:
+			f.seek(trailer_offset - 1)
 			f.write(b"\x00")
 
 		# write version
 		if not self.version_data is None:
+			f.seek(trailer_offset)
 			f.write(self.version_data)
 
 def ensure_hex_string(val, **kwargs):
